@@ -10,3 +10,6 @@ wheels/
 .venv
 data/
 
+# Secrets (API keys)
+.env
+

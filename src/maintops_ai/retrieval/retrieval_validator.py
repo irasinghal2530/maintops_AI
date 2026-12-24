@@ -2,8 +2,8 @@ import json
 import sys
 from datetime import datetime
 
-from maintops_ai.config import EMBEDDING_MODEL, EVAL_DIR, QUESTIONS_FILE, SPARSE_MODEL
-from maintops_ai.retrieval.retriever import METHODS, RRF_K, Retriever, TOP_K
+from maintops_ai.config import EMBEDDING_MODEL, EVAL_DIR, QUESTIONS_FILE, RERANKER_MODEL, SPARSE_MODEL
+from maintops_ai.retrieval.retriever import METHODS, RERANK_CANDIDATES, RRF_K, Retriever, TOP_K
 
 RESULTS_DIR = EVAL_DIR / "results"
 
@@ -14,6 +14,7 @@ MODEL_FOR_METHOD = {
     "dense": EMBEDDING_MODEL,
     "sparse": SPARSE_MODEL,
     "hybrid": f"{EMBEDDING_MODEL} + {SPARSE_MODEL}, RRF k={RRF_K}",
+    "hybrid_rerank": f"hybrid top {RERANK_CANDIDATES} reranked by {RERANKER_MODEL}",
 }
 
 
@@ -100,15 +101,15 @@ def print_comparison(runs: list[dict]) -> None:
     """Side-by-side: rank of the first correct chunk for each question and method."""
     methods = [run["method"] for run in runs]
     print("\n=== COMPARISON (rank of first correct chunk, - = not in top 5) ===")
-    print("".join(f"{m:>8}" for m in methods) + "  question")
+    print("".join(f"{m:>14}" for m in methods) + "  question")
     for i, item in enumerate(runs[0]["questions"]):
         ranks = [run["questions"][i]["rank"] for run in runs]
-        print("".join(f"{(r or '-'):>8}" for r in ranks) + f"  {item['question']}")
+        print("".join(f"{(r or '-'):>14}" for r in ranks) + f"  {item['question']}")
 
     print()
     for run in runs:
         s = run["summary"]
-        print(f"{run['method']:>8}: hit rate @{TOP_K} {s['hit_rate']:.0%} ({s['hits']}/{s['questions']}), MRR {s['mrr']:.2f}")
+        print(f"{run['method']:>14}: hit rate @{TOP_K} {s['hit_rate']:.0%} ({s['hits']}/{s['questions']}), MRR {s['mrr']:.2f}")
 
 
 def validate_all(methods: list[str]) -> bool:
