@@ -64,15 +64,19 @@ class Retriever:
         self,
         query: str,
         top_k: int = TOP_K,
-        source: str | None = None,
+        source: str | list[str] | None = None,
         method: str = "dense",
     ) -> list[dict]:
         """
         Return the top_k chunks for a question, best first.
         method: "dense" (meaning), "sparse" (keywords), "hybrid" (both, merged)
                 or "hybrid_rerank" (hybrid, then re-ordered by a cross-encoder).
-        source: e.g. "maint_data" to search only one manual.
+        source: e.g. "maint_data" to search only one manual, or a list of manuals
+                to compare: each is searched on its own (top_k chunks each).
         """
+        if isinstance(source, list):
+            return self._search_each(query, top_k, source, method)
+
         if method == "hybrid_rerank":
             candidates = self.search(query, top_k=RERANK_CANDIDATES, source=source, method="hybrid")
             return self._rerank(query, candidates, top_k)
@@ -98,6 +102,17 @@ class Retriever:
         # Dense: cosine similarity (0-1). Sparse: BM25 (no fixed range). Hybrid: RRF score.
         # Hybrid_rerank: cross-encoder relevance (higher = better, can be negative).
         return [{**hit.payload, "score": hit.score} for hit in hits]
+
+    def _search_each(self, query: str, top_k: int, sources: list[str], method: str) -> list[dict]:
+        """
+        Search each manual separately and interleave the results by rank
+        (1st of each manual, then 2nd of each, ...).
+        Searching them together lets one manual fill the whole top_k: on the comparison
+        questions the cover pages of both manuals, which match "ABB" and "Baldor",
+        pushed one manual's answer out of the top 5.
+        """
+        per_source = [self.search(query, top_k=top_k, source=s, method=method) for s in sources]
+        return [hits[i] for i in range(top_k) for hits in per_source if i < len(hits)]
 
     def _hybrid_search(self, query: str, top_k: int, search_filter):
         """

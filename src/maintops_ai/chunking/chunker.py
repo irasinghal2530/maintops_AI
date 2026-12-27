@@ -10,7 +10,7 @@ from docling_core.transforms.chunker.hierarchical_chunker import (
 from docling_core.transforms.serializer.markdown import MarkdownTableSerializer
 from docling_core.types.doc import DoclingDocument, TableItem
 
-from maintops_ai.config import PROCESSED_DIR, CHUNKS_DIR
+from maintops_ai.config import CHUNKS_DIR, MANUALS, PROCESSED_DIR
 
 # Pieces of the same section are merged until a chunk would pass this size.
 # Larger tables are split into row groups; a single long paragraph is kept whole.
@@ -59,10 +59,20 @@ def _piece_texts(piece) -> list[str]:
     return [text]
 
 
+def manual_info(source: str) -> dict:
+    """Manufacturer, document code and revision for a manual, from config.MANUALS."""
+    info = MANUALS.get(source)
+    if info is None:
+        print(f"  Warning: '{source}' is not in config.MANUALS; its chunks get no manufacturer or revision")
+        info = {}
+    return {key: info.get(key, "") for key in ("manufacturer", "document_code", "revision")}
+
+
 def chunk_document(document: DoclingDocument, source: str) -> list[dict]:
     """Split a parsed document into section-aware chunks."""
     chunks = []
     current = None
+    info = manual_info(source)
 
     # HierarchicalChunker gives one piece per paragraph, list or table,
     # along with the headings it sits under
@@ -85,6 +95,7 @@ def chunk_document(document: DoclingDocument, source: str) -> list[dict]:
                 current = {
                     "chunk_id": f"{source}#{len(chunks):04d}",
                     "source": source,
+                    **info,
                     "section": headings[-1] if headings else "",
                     "headings": headings,
                     "pages": sorted(pages),

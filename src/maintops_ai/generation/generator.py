@@ -1,6 +1,9 @@
+import hashlib
+import json
 import re
 import sys
 import time
+from pathlib import Path
 
 from google import genai
 from google.genai import errors, types
@@ -17,6 +20,8 @@ SYSTEM_PROMPT = f"""You are MaintOps AI, an assistant for motor maintenance tech
 Answer the question using ONLY the numbered manual excerpts you are given.
 - After every sentence that uses an excerpt, cite it with its number in square brackets, e.g. [2] or [1][3].
 - Keep values, units, part numbers and safety warnings exactly as they appear in the excerpts.
+- Excerpts may come from different manuals. Say which manual a value comes from when more than
+  one manual is involved, and never apply one manufacturer's value to another's motors.
 - If a procedure has steps, give them as a numbered list.
 - Be concise: answer the question, then stop.
 - If the excerpts do not contain the answer, reply with exactly: "{NOT_FOUND}"
@@ -29,13 +34,56 @@ RETRIES = 3
 RETRY_WAIT_SECONDS = 60
 
 
+def manual_label(chunk: dict) -> str:
+    """e.g. 'ABB 3GZF500730-85 (Rev H, 06-2022)'; falls back to the source id for unlabelled manuals."""
+    if not chunk.get("manufacturer"):
+        return chunk["source"]
+    return f"{chunk['manufacturer']} {chunk['document_code']} ({chunk['revision']})"
+
+
 def format_context(chunks: list[dict]) -> str:
-    """Number the chunks [1]..[n] and label each with where it came from."""
+    """Number the chunks [1]..[n] and label each with the manual, section and pages it came from."""
     blocks = []
     for n, chunk in enumerate(chunks, start=1):
         pages = ", ".join(str(p) for p in chunk["pages"])
-        blocks.append(f"[{n}] {chunk['source']} | {chunk['section']} | pages {pages}\n{chunk['text']}")
+        blocks.append(f"[{n}] {manual_label(chunk)} | {chunk['section']} | pages {pages}\n{chunk['text']}")
     return "\n\n".join(blocks)
+
+
+class DailyQuotaExceeded(Exception):
+    """The API key has used up today's requests: retrying within the run won't help."""
+
+
+class LLMCache:
+    """
+    Saved LLM replies, keyed by model + system prompt + prompt. With temperature 0 the same
+    prompt gives (nearly) the same reply, so re-running an evaluation reuses earlier replies
+    instead of spending the free tier's daily requests. Any change to the model, the system
+    prompt or the retrieved chunks changes the key, so stale replies are never reused.
+    """
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.replies = {}
+        if path.exists():
+            for line in path.read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    entry = json.loads(line)
+                    self.replies[entry["key"]] = entry["reply"]
+
+    @staticmethod
+    def key(prompt: str) -> str:
+        return hashlib.sha256(f"{LLM_MODEL}\n{SYSTEM_PROMPT}\n{prompt}".encode("utf-8")).hexdigest()
+
+    def get(self, prompt: str) -> str | None:
+        return self.replies.get(self.key(prompt))
+
+    def put(self, prompt: str, reply: str) -> None:
+        key = self.key(prompt)
+        self.replies[key] = reply
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"key": key, "model": LLM_MODEL, "reply": reply}, ensure_ascii=False) + "\n")
 
 
 def cited_numbers(answer: str) -> list[int]:
@@ -44,24 +92,33 @@ def cited_numbers(answer: str) -> list[int]:
 
 
 class AnswerGenerator:
-    def __init__(self, retriever: Retriever | None = None):
+    def __init__(self, retriever: Retriever | None = None, cache: LLMCache | None = None):
         self.retriever = retriever or Retriever()
         self.client = genai.Client()  # reads GEMINI_API_KEY (or GOOGLE_API_KEY) from the environment
+        self.cache = cache  # optional: the evaluation passes one, interactive use doesn't
 
     def _ask_llm(self, prompt: str) -> str:
-        """Send the prompt to Gemini, retrying when the free-tier rate limit is hit."""
+        """Send the prompt to Gemini, retrying when the per-minute rate limit is hit."""
+        if self.cache and (cached := self.cache.get(prompt)) is not None:
+            return cached
+
         config = types.GenerateContentConfig(system_instruction=SYSTEM_PROMPT, temperature=0)
         for attempt in range(1, RETRIES + 1):
             try:
                 response = self.client.models.generate_content(model=LLM_MODEL, contents=prompt, config=config)
-                return (response.text or "").strip()
+                reply = (response.text or "").strip()
+                if self.cache and reply:
+                    self.cache.put(prompt, reply)
+                return reply
             except errors.APIError as error:
+                if error.code == 429 and "PerDay" in str(error):
+                    raise DailyQuotaExceeded(str(error)) from error
                 if error.code != 429 or attempt == RETRIES:
                     raise
                 print(f"  rate limit hit, waiting {RETRY_WAIT_SECONDS}s (attempt {attempt}/{RETRIES})")
                 time.sleep(RETRY_WAIT_SECONDS)
 
-    def answer(self, question: str, source: str | None = None, top_k: int = TOP_K) -> dict:
+    def answer(self, question: str, source: str | list[str] | None = None, top_k: int = TOP_K) -> dict:
         """Retrieve chunks, ask the LLM to answer from them, and return answer + citations."""
         chunks = self.retriever.search(question, top_k=top_k, source=source, method=ANSWER_RETRIEVAL_METHOD)
         prompt = f"Manual excerpts:\n\n{format_context(chunks)}\n\nQuestion: {question}"
@@ -69,7 +126,8 @@ class AnswerGenerator:
 
         # Keep only citations that point at a real excerpt
         citations = [
-            {"n": n, **{key: chunks[n - 1][key] for key in ("chunk_id", "source", "section", "pages")}}
+            {"n": n, "manual": manual_label(chunks[n - 1]),
+             **{key: chunks[n - 1][key] for key in ("chunk_id", "source", "section", "pages")}}
             for n in cited_numbers(text)
             if 1 <= n <= len(chunks)
         ]
@@ -95,5 +153,5 @@ if __name__ == "__main__":
     result = generator.answer(question)
     print(f"Q: {question}\n\n{result['answer']}\n\nSources:")
     for c in result["citations"]:
-        print(f"  [{c['n']}] {c['source']} | {c['section']} | pages {c['pages']}")
+        print(f"  [{c['n']}] {c['manual']} | {c['section']} | pages {c['pages']}")
     generator.close()

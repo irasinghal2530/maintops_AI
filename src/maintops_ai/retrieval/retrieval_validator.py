@@ -23,41 +23,87 @@ def normalize(text: str) -> str:
     return " ".join(text.lower().split())
 
 
-def is_hit(result: dict, item: dict) -> bool:
-    """True if the chunk contains answer_text; questions without one fall back to the page check."""
-    answer = normalize(item.get("answer_text") or "")
-    if answer:
-        return answer in normalize(result["text"])
-    return bool(set(result["pages"]) & set(item["expected_pages"]))
+def load_questions() -> list[dict]:
+    """
+    The evaluation questions. Each one has a kind (default "single"):
+      single       - answered by one chunk of the manual named in "source"
+      comparison   - needs a chunk from each of several manuals (no "source": searches all)
+      unanswerable - the manuals don't say; the assistant must refuse (not used for retrieval)
+    """
+    questions = json.loads(QUESTIONS_FILE.read_text(encoding="utf-8"))
+    for item in questions:
+        item.setdefault("kind", "single")
+        if item["kind"] != "unanswerable" and not (answer_parts(item) or item.get("expected_pages")):
+            raise ValueError(f"needs answer_text or expected_pages: {item['question']}")
+    return questions
+
+
+def answer_parts(item: dict) -> list[list[str]]:
+    """
+    answer_text as a list of parts, each a list of accepted (normalized) wordings.
+      "text"                    one part: the chunk must contain it
+      ["text a", "text b"]      two parts, e.g. one from each manual: both must be retrieved
+      ["text a", ["b1", "b2"]]  a part can list wordings that are each enough, for a fact
+                                that more than one chunk states
+    """
+    answer = item.get("answer_text") or []
+    parts = [answer] if isinstance(answer, str) else answer
+    parts = [[part] if isinstance(part, str) else part for part in parts]
+    return [wordings for wordings in ([normalize(w) for w in part if w.strip()] for part in parts) if wordings]
 
 
 def first_correct_rank(results: list[dict], item: dict) -> int | None:
-    """Rank (1 = best) of the first result that is a hit, or None if no result is."""
-    for rank, result in enumerate(results, start=1):
-        if is_hit(result, item):
-            return rank
-    return None
+    """
+    Rank (1 = best) at which the results first hold the whole answer, or None if they never do.
+    Each answer_text part must appear in some chunk; the rank is that of the last part found.
+    Questions without answer_text fall back to the first chunk on an expected page.
+    """
+    parts = answer_parts(item)
+    if not parts:
+        expected = set(item["expected_pages"])
+        return next((rank for rank, r in enumerate(results, start=1) if set(r["pages"]) & expected), None)
+
+    ranks = []
+    for wordings in parts:
+        rank = next((rank for rank, r in enumerate(results, start=1)
+                     if any(w in normalize(r["text"]) for w in wordings)), None)
+        if rank is None:
+            return None
+        ranks.append(rank)
+    return max(ranks)
+
+
+def score(question_results: list[dict]) -> dict:
+    """Hit rate and MRR (how high the first correct result is ranked on average, 1.0 = always first)."""
+    total = len(question_results)
+    hits = sum(1 for q in question_results if q["hit"])
+    mrr = sum(1 / q["rank"] for q in question_results if q["rank"]) / total
+    return {"questions": total, "hits": hits, "hit_rate": round(hits / total, 3), "mrr": round(mrr, 3)}
 
 
 def evaluate(retriever: Retriever, questions: list[dict], method: str) -> dict:
-    """Ask every question with one method; return scores and every retrieved chunk."""
+    """Ask every answerable question with one method; return scores and every retrieved chunk."""
     print(f"\n=== {method.upper()} ===")
     question_results = []
 
     for item in questions:
+        if item["kind"] == "unanswerable":
+            continue
         results = retriever.search(item["question"], top_k=TOP_K, source=item.get("source"), method=method)
         rank = first_correct_rank(results, item)
 
         if rank:
             print(f"HIT  (rank {rank}) {item['question']}")
         else:
-            found = [r["pages"] for r in results]
-            answer = f"answer '{item['answer_text']}' on " if item.get("answer_text") else ""
-            print(f"MISS {item['question']}  expected {answer}pages {item['expected_pages']}, got pages {found}")
+            found = [f"{r['source']} p{r['pages']}" for r in results]
+            expected = f"answer {item['answer_text']}" if item.get("answer_text") else f"pages {item['expected_pages']}"
+            print(f"MISS {item['question']}  expected {expected}, got {found}")
 
         question_results.append({
             "question": item["question"],
-            "expected_pages": item["expected_pages"],
+            "kind": item["kind"],
+            "source": item.get("source"),
+            "expected_pages": item.get("expected_pages"),
             "answer_text": item.get("answer_text"),
             "hit": rank is not None,
             "rank": rank,
@@ -66,6 +112,7 @@ def evaluate(retriever: Retriever, questions: list[dict], method: str) -> dict:
                     "rank": i,
                     "score": round(r["score"], 4),
                     "chunk_id": r["chunk_id"],
+                    "source": r["source"],
                     "section": r["section"],
                     "pages": r["pages"],
                     "text": r["text"],
@@ -74,17 +121,14 @@ def evaluate(retriever: Retriever, questions: list[dict], method: str) -> dict:
             ],
         })
 
-    total = len(question_results)
-    hits = sum(1 for q in question_results if q["hit"])
-    # MRR: how high the first correct result is ranked on average (1.0 = always first)
-    mrr = sum(1 / q["rank"] for q in question_results if q["rank"]) / total
-
+    kinds = sorted({q["kind"] for q in question_results})
     return {
         "method": method,
         "questions_file": QUESTIONS_FILE.name,
         "model": MODEL_FOR_METHOD[method],
         "top_k": TOP_K,
-        "summary": {"questions": total, "hits": hits, "hit_rate": round(hits / total, 3), "mrr": round(mrr, 3)},
+        "summary": score(question_results),
+        "summary_by_kind": {k: score([q for q in question_results if q["kind"] == k]) for k in kinds},
         "questions": question_results,
     }
 
@@ -109,11 +153,13 @@ def print_comparison(runs: list[dict]) -> None:
     print()
     for run in runs:
         s = run["summary"]
-        print(f"{run['method']:>14}: hit rate @{TOP_K} {s['hit_rate']:.0%} ({s['hits']}/{s['questions']}), MRR {s['mrr']:.2f}")
+        by_kind = ", ".join(f"{k} {v['hits']}/{v['questions']}" for k, v in run["summary_by_kind"].items())
+        print(f"{run['method']:>14}: hit rate @{TOP_K} {s['hit_rate']:.0%} ({s['hits']}/{s['questions']}), "
+              f"MRR {s['mrr']:.2f}  [{by_kind}]")
 
 
 def validate_all(methods: list[str]) -> bool:
-    questions = json.loads(QUESTIONS_FILE.read_text(encoding="utf-8"))
+    questions = load_questions()
     timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
 
     retriever = Retriever()
