@@ -1,9 +1,9 @@
-import json
 import math
 
 from qdrant_client import QdrantClient, models
 
 from maintops_ai.config import CHUNKS_DIR, COLLECTION_NAME, VECTOR_DB_DIR
+from maintops_ai.rag.chunks import load_chunks
 
 
 def stored_points(client: QdrantClient, source: str) -> list:
@@ -70,8 +70,7 @@ def validate_all() -> bool:
 
         # Every chunks file should be fully and correctly stored
         for chunks_path in chunk_files:
-            with chunks_path.open(encoding="utf-8") as f:
-                chunks = [json.loads(line) for line in f if line.strip()]
+            chunks = load_chunks(chunks_path)
             if not chunks:
                 continue
 
@@ -87,7 +86,3 @@ def validate_all() -> bool:
         return failed == 0
     finally:
         client.close()
-
-
-if __name__ == "__main__":
-    raise SystemExit(0 if validate_all() else 1)

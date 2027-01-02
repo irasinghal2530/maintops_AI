@@ -1,29 +1,40 @@
 [project]
 name = "maintops-ai"
 version = "0.1.0"
-description = "Add your description here"
+description = "Evidence-grounded assistant for industrial motor maintenance: manual RAG and equipment tools"
 readme = "README.md"
 authors = [
     { name = "ira singhal", email = "ira.singhal@c4i4.org" }
 ]
 requires-python = ">=3.13"
 dependencies = [
-    "docling>=2.157.0",
     "fastembed>=0.9.1",
     "google-genai>=3.12.0",
+    "numpy>=2.5.5",
+    "pydantic>=2.14.4",
     "python-dotenv>=1.2.4",
     "qdrant-client>=1.20.0",
     "sentence-transformers>=6.3.0",
 ]
 
 [project.scripts]
-maintops-ai = "maintops_ai:main"
+maintops-ai = "maintops_ai.cli:main"
 
 [build-system]
 requires = ["uv_build>=0.11.28,<0.12.0"]
 build-backend = "uv_build"
 
+# Offline work only. `uv sync` installs every group; production uses `uv sync --no-default-groups`.
 [dependency-groups]
+ingest = [
+    "docling>=2.157.0",
+]
+eval = [
+    "scikit-learn>=1.10.0",
+]
 dev = [
     "pytest>=9.2.0",
 ]
+
+[tool.uv]
+default-groups = ["dev", "ingest", "eval"]

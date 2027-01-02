@@ -2,15 +2,16 @@
 
 import pytest
 
-from maintops_ai.generation import generator
-from maintops_ai.generation.answer_validator import (
+from maintops_ai.evaluation.answers import (
     check_answer,
     check_unanswerable,
     missing_facts,
     normalize_fact,
 )
-from maintops_ai.generation.generator import NOT_FOUND, LLMCache, cited_numbers, manual_label
-from maintops_ai.retrieval.retrieval_validator import answer_parts, first_correct_rank, normalize
+from maintops_ai.evaluation.retrieval import answer_parts, first_correct_rank, normalize
+from maintops_ai.rag import generator
+from maintops_ai.rag.chunks import manual_label
+from maintops_ai.rag.generator import NOT_FOUND, LLMCache, cited_numbers
 
 
 def chunk(text, pages=(1,), source="maint_data"):
@@ -109,7 +110,7 @@ def test_check_unanswerable():
 
 
 def test_search_each_interleaves_manuals_by_rank():
-    from maintops_ai.retrieval.retriever import Retriever
+    from maintops_ai.rag.retriever import Retriever
 
     retriever = Retriever.__new__(Retriever)  # skip loading models and the vector store
     hits = {"abb": ["a1", "a2", "a3"], "baldor": ["b1"]}

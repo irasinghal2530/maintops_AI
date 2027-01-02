@@ -126,7 +126,3 @@ def chunk_all(processed_dir: Path = PROCESSED_DIR, chunks_dir: Path = CHUNKS_DIR
                 f.write(json.dumps(chunk, ensure_ascii=False) + "\n")
 
         print(f"{relative}: {len(chunks)} chunks")
-
-
-if __name__ == "__main__":
-    chunk_all()

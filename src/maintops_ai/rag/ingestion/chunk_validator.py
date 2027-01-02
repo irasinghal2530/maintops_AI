@@ -2,7 +2,7 @@ import json
 from pathlib import Path
 
 from maintops_ai.config import PROCESSED_DIR, CHUNKS_DIR
-from maintops_ai.chunking.chunker import MAX_CHARS
+from maintops_ai.rag.ingestion.chunker import MAX_CHARS
 
 MIN_CHARS = 30
 
@@ -35,7 +35,6 @@ def validate_chunk_file(chunks_path: Path) -> tuple[list[str], list[str]]:
         errors.append(f"{empty} empty chunks")
     if no_section:
         warnings.append(f"{no_section} chunks without a section heading")
-        print(chunks)
     if too_long:
         warnings.append(f"{too_long} chunks over {MAX_CHARS} chars (a single long paragraph or table row)")
     if too_short:
@@ -64,7 +63,3 @@ def validate_all() -> bool:
 
     print(f"\n{len(documents) - failed}/{len(documents)} documents have valid chunks.")
     return failed == 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(0 if validate_all() else 1)

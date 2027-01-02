@@ -1,8 +1,9 @@
-import sys
+from __future__ import annotations
 
-from fastembed import SparseTextEmbedding
+from functools import cached_property
+from typing import TYPE_CHECKING
+
 from qdrant_client import QdrantClient, models
-from sentence_transformers import CrossEncoder, SentenceTransformer
 
 from maintops_ai.config import (
     COLLECTION_NAME,
@@ -12,7 +13,11 @@ from maintops_ai.config import (
     SPARSE_MODEL,
     VECTOR_DB_DIR,
 )
-from maintops_ai.embedding.embedder import embedding_text
+from maintops_ai.rag.chunks import embedding_text
+
+if TYPE_CHECKING:
+    from fastembed import SparseTextEmbedding
+    from sentence_transformers import CrossEncoder, SentenceTransformer
 
 TOP_K = 5
 METHODS = ("dense", "sparse", "hybrid", "hybrid_rerank")
@@ -40,17 +45,24 @@ class Retriever:
     """
 
     def __init__(self):
-        # Loaded once and reused for every search
-        self.dense_model = SentenceTransformer(EMBEDDING_MODEL)
-        self.sparse_model = SparseTextEmbedding(SPARSE_MODEL)
         self.client = QdrantClient(path=str(VECTOR_DB_DIR))
-        self._reranker = None  # loaded on first use, so other methods don't pay for it
 
-    @property
+    # Each model is imported and loaded on first use, then kept: importing PyTorch alone takes
+    # many seconds, and only hybrid_rerank needs all three.
+    @cached_property
+    def dense_model(self) -> SentenceTransformer:
+        from sentence_transformers import SentenceTransformer
+        return SentenceTransformer(EMBEDDING_MODEL)
+
+    @cached_property
+    def sparse_model(self) -> SparseTextEmbedding:
+        from fastembed import SparseTextEmbedding
+        return SparseTextEmbedding(SPARSE_MODEL)
+
+    @cached_property
     def reranker(self) -> CrossEncoder:
-        if self._reranker is None:
-            self._reranker = CrossEncoder(RERANKER_MODEL)
-        return self._reranker
+        from sentence_transformers import CrossEncoder
+        return CrossEncoder(RERANKER_MODEL)
 
     def _query_vector(self, query: str, method: str):
         if method == "dense":
@@ -161,18 +173,3 @@ class Retriever:
 
     def close(self) -> None:
         self.client.close()
-
-
-if __name__ == "__main__":
-    # Usage: python -m maintops_ai.retrieval.retriever "your question"
-    # Shows every method's results one after the other, for comparison.
-    question = " ".join(sys.argv[1:]) or "What should I do if the motor fails to start?"
-
-    retriever = Retriever()
-    print(f"Q: {question}")
-    for method in METHODS:
-        print(f"\n=== {method.upper()} ===")
-        for rank, result in enumerate(retriever.search(question, method=method), start=1):
-            print(f"{rank}. [{result['score']:.3f}] {result['section']} | pages {result['pages']}")
-            print(f"   {result['text'][:160].replace(chr(10), ' ')}")
-    retriever.close()

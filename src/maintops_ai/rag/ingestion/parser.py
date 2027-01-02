@@ -180,7 +180,3 @@ def ingest_manuals(
     print(f"Parsing completed: {len(manuals) - len(failed)} succeeded, {len(failed)} failed.")
     for relative in failed:
         print(f"  - {relative}")
-
-
-if __name__ == "__main__":
-    ingest_manuals()

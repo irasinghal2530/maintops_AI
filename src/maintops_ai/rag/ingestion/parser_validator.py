@@ -2,7 +2,7 @@ import json
 from pathlib import Path
 
 from maintops_ai.config import RAW_DIR, PROCESSED_DIR
-from maintops_ai.ingestion.parser import discover_manuals
+from maintops_ai.rag.ingestion.parser import discover_manuals
 
 MIN_MARKDOWN_CHARS = 100
 
@@ -47,7 +47,3 @@ def validate_all() -> bool:
 
     print(f"\n{len(manuals) - failed}/{len(manuals)} manuals valid.")
     return failed == 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(0 if validate_all() else 1)

@@ -1,11 +1,12 @@
 import json
-import sys
 from datetime import datetime
 
-from maintops_ai.config import EMBEDDING_MODEL, EVAL_DIR, QUESTIONS_FILE, RERANKER_MODEL, SPARSE_MODEL
-from maintops_ai.retrieval.retriever import METHODS, RERANK_CANDIDATES, RRF_K, Retriever, TOP_K
+from maintops_ai.config import EMBEDDING_MODEL, QUESTIONS_FILE, RERANKER_MODEL, RESULTS_DIR, SPARSE_MODEL
+from maintops_ai.evaluation.metrics import mean, recall, reciprocal_rank
+from maintops_ai.rag.retriever import METHODS, RERANK_CANDIDATES, RRF_K, Retriever, TOP_K
 
-RESULTS_DIR = EVAL_DIR / "results"
+# Depth for MRR: how far down the ranking a first relevant chunk still counts
+MRR_K = 10
 
 # Share of questions that must find a correct chunk in the top results
 MIN_HIT_RATE = 0.8
@@ -52,33 +53,53 @@ def answer_parts(item: dict) -> list[list[str]]:
     return [wordings for wordings in ([normalize(w) for w in part if w.strip()] for part in parts) if wordings]
 
 
-def first_correct_rank(results: list[dict], item: dict) -> int | None:
+def part_ranks(results: list[dict], item: dict) -> list[int | None]:
     """
-    Rank (1 = best) at which the results first hold the whole answer, or None if they never do.
-    Each answer_text part must appear in some chunk; the rank is that of the last part found.
-    Questions without answer_text fall back to the first chunk on an expected page.
+    For each part of the answer, the rank (1 = best) of the first chunk holding it, or None.
+    Questions without answer_text have one part: any chunk on an expected page.
     """
     parts = answer_parts(item)
     if not parts:
         expected = set(item["expected_pages"])
-        return next((rank for rank, r in enumerate(results, start=1) if set(r["pages"]) & expected), None)
+        return [next((rank for rank, r in enumerate(results, start=1) if set(r["pages"]) & expected), None)]
+    texts = [normalize(r["text"]) for r in results]
+    return [next((rank for rank, text in enumerate(texts, start=1) if any(w in text for w in wordings)), None)
+            for wordings in parts]
 
-    ranks = []
-    for wordings in parts:
-        rank = next((rank for rank, r in enumerate(results, start=1)
-                     if any(w in normalize(r["text"]) for w in wordings)), None)
-        if rank is None:
-            return None
-        ranks.append(rank)
-    return max(ranks)
+
+def first_correct_rank(results: list[dict], item: dict) -> int | None:
+    """Rank at which the results first hold the whole answer (its last part), or None if they never do."""
+    ranks = part_ranks(results, item)
+    return None if None in ranks else max(ranks)
+
+
+def retrieval_metrics(retriever: Retriever, item: dict, method: str) -> tuple[list[dict], dict]:
+    """
+    The chunks the LLM would get for a question, and their recall@5 and reciprocal rank@10.
+    A comparison gets TOP_K chunks per manual, interleaved: already 10 for two manuals. For one
+    manual the ranking is fetched to MRR_K, and its first TOP_K are what the LLM gets.
+    """
+    several = isinstance(item.get("source"), list)
+    ranking = retriever.search(item["question"], top_k=TOP_K if several else MRR_K,
+                               source=item.get("source"), method=method)
+    context = ranking if several else ranking[:TOP_K]
+    return context, {
+        "recall_at_5": recall(part_ranks(context, item)),
+        "reciprocal_rank_at_10": reciprocal_rank(part_ranks(ranking[:MRR_K], item)),
+    }
 
 
 def score(question_results: list[dict]) -> dict:
-    """Hit rate and MRR (how high the first correct result is ranked on average, 1.0 = always first)."""
+    """Recall@5, MRR@10, and the hit rate: the share of questions whose whole answer was retrieved."""
     total = len(question_results)
     hits = sum(1 for q in question_results if q["hit"])
-    mrr = sum(1 / q["rank"] for q in question_results if q["rank"]) / total
-    return {"questions": total, "hits": hits, "hit_rate": round(hits / total, 3), "mrr": round(mrr, 3)}
+    return {
+        "questions": total,
+        "hits": hits,
+        "hit_rate": round(hits / total, 3),
+        "recall_at_5": round(mean([q["recall_at_5"] for q in question_results]), 3),
+        "mrr_at_10": round(mean([q["reciprocal_rank_at_10"] for q in question_results]), 3),
+    }
 
 
 def evaluate(retriever: Retriever, questions: list[dict], method: str) -> dict:
@@ -89,7 +110,7 @@ def evaluate(retriever: Retriever, questions: list[dict], method: str) -> dict:
     for item in questions:
         if item["kind"] == "unanswerable":
             continue
-        results = retriever.search(item["question"], top_k=TOP_K, source=item.get("source"), method=method)
+        results, metrics = retrieval_metrics(retriever, item, method)
         rank = first_correct_rank(results, item)
 
         if rank:
@@ -107,6 +128,7 @@ def evaluate(retriever: Retriever, questions: list[dict], method: str) -> dict:
             "answer_text": item.get("answer_text"),
             "hit": rank is not None,
             "rank": rank,
+            **metrics,
             "results": [
                 {
                     "rank": i,
@@ -154,8 +176,8 @@ def print_comparison(runs: list[dict]) -> None:
     for run in runs:
         s = run["summary"]
         by_kind = ", ".join(f"{k} {v['hits']}/{v['questions']}" for k, v in run["summary_by_kind"].items())
-        print(f"{run['method']:>14}: hit rate @{TOP_K} {s['hit_rate']:.0%} ({s['hits']}/{s['questions']}), "
-              f"MRR {s['mrr']:.2f}  [{by_kind}]")
+        print(f"{run['method']:>14}: recall@{TOP_K} {s['recall_at_5']:.1%}, MRR@{MRR_K} {s['mrr_at_10']:.3f}, "
+              f"whole answer found {s['hits']}/{s['questions']}  [{by_kind}]")
 
 
 def validate_all(methods: list[str]) -> bool:
@@ -172,10 +194,3 @@ def validate_all(methods: list[str]) -> bool:
     print_comparison(runs)
 
     return all(run["summary"]["hit_rate"] >= MIN_HIT_RATE for run in runs)
-
-
-if __name__ == "__main__":
-    # Usage: python -m maintops_ai.retrieval.retrieval_validator           (all methods)
-    #        python -m maintops_ai.retrieval.retrieval_validator sparse    (one method)
-    chosen = sys.argv[1:] or list(METHODS)
-    raise SystemExit(0 if validate_all(chosen) else 1)

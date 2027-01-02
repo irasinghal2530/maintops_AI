@@ -1,11 +1,12 @@
 import json
 import re
-import sys
 from datetime import datetime
 
-from maintops_ai.config import ANSWER_RETRIEVAL_METHOD, LLM_CACHE_FILE, LLM_MODEL, QUESTIONS_FILE
-from maintops_ai.generation.generator import AnswerGenerator, DailyQuotaExceeded, LLMCache
-from maintops_ai.retrieval.retrieval_validator import RESULTS_DIR, first_correct_rank, load_questions
+from maintops_ai.config import ANSWER_RETRIEVAL_METHOD, LLM_CACHE_FILE, LLM_MODEL, QUESTIONS_FILE, RAG_BASELINE_FILE, RESULTS_DIR
+from maintops_ai.evaluation.metrics import changed_answers, load_baseline, print_scorecard, scorecard
+from maintops_ai.evaluation.retrieval import first_correct_rank, load_questions, retrieval_metrics
+from maintops_ai.llm import DailyQuotaExceeded
+from maintops_ai.rag.generator import AnswerGenerator, LLMCache
 
 # Share of answerable questions whose answer must cite a chunk holding the expected answer
 MIN_GROUNDED_RATE = 0.8
@@ -81,10 +82,15 @@ def summarize(records: list[dict]) -> dict:
     }
 
 
-def validate_all(limit: int | None = None) -> bool:
+def validate_all(limit: int | None = None, measure: bool = False, save_baseline: bool = False) -> bool:
+    """
+    Answer every question and score it. Saved replies are reused; with measure, a saved reply
+    without recorded time and tokens is asked again, so every question has a latency and cost.
+    """
     questions = load_questions()[:limit]
     cache = LLMCache(LLM_CACHE_FILE)
-    generator = AnswerGenerator(cache=cache)
+    generator = AnswerGenerator(cache=cache, measure=measure)
+    generator.retriever.search("warm up", method=ANSWER_RETRIEVAL_METHOD)  # load models before timing
     records = []
     stopped = None
 
@@ -95,6 +101,8 @@ def validate_all(limit: int | None = None) -> bool:
             stopped = "the API key's daily request quota ran out"
             break
         check = check_unanswerable(result) if item["kind"] == "unanswerable" else check_answer(result, item)
+        if item["kind"] != "unanswerable":
+            check |= retrieval_metrics(generator.retriever, item, ANSWER_RETRIEVAL_METHOD)[1]
         print(f"{'OK  ' if not check['problems'] else 'FAIL'} [{item['kind']}] {item['question']}"
               + (f"  -> {', '.join(check['problems'])}" if check["problems"] else ""))
         records.append({
@@ -107,15 +115,18 @@ def validate_all(limit: int | None = None) -> bool:
 
     generator.close()
     summary = summarize(records)
+    card = scorecard(records)
 
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     out_file = RESULTS_DIR / f"answers_{datetime.now():%Y-%m-%d_%H-%M-%S}.json"
     run = {
         "llm_model": LLM_MODEL,
+        "served_by": sorted({r["usage"]["served_by"] or "unknown" for r in records if r["usage"]}),
         "retrieval_method": ANSWER_RETRIEVAL_METHOD,
         "questions_file": QUESTIONS_FILE.name,
         "complete": stopped is None,
         "questions_answered": f"{len(records)}/{len(questions)}",
+        "scorecard": card,
         "summary": summary,
         # Chunk text is already in the retrieval results; keep only IDs here to stay readable
         "answers": [{**r, "chunks": [c["chunk_id"] for c in r["chunks"]]} for r in records],
@@ -129,7 +140,22 @@ def validate_all(limit: int | None = None) -> bool:
     for kind, scores in summary["by_kind"].items():
         print(f"{kind:>21}: grounded {scores['grounded']['passed']}/{scores['grounded']['of']}, "
               f"correct {scores['correct']['passed']}/{scores['correct']['of']}")
+    full_run = not stopped and limit is None
+    baseline = load_baseline(RAG_BASELINE_FILE) if full_run else None
+    print_scorecard(card, baseline["scorecard"] if baseline else None)
+    if baseline:
+        for label, changed in zip(("Newly passing", "Newly failing"), changed_answers(records, baseline["answers"])):
+            for question in changed:
+                print(f"  {label}: {question}")
+    if run["served_by"] and run["served_by"] != [LLM_MODEL]:
+        print(f"Note: {LLM_MODEL} was requested, but the API answered with {', '.join(run['served_by'])}")
     print(f"Saved to {out_file}")
+    if save_baseline:
+        if full_run and card["measured"] == f"{len(records)}/{len(records)}":
+            RAG_BASELINE_FILE.write_text(out_file.read_text(encoding="utf-8"), encoding="utf-8")
+            print(f"Saved as the baseline: {RAG_BASELINE_FILE}")
+        else:
+            print("NOT saved as the baseline: it needs a full run with every question measured (use --measure)")
 
     if stopped:
         print(f"STOPPED EARLY after {len(records)}/{len(questions)} questions: {stopped}. "
@@ -143,11 +169,3 @@ def validate_all(limit: int | None = None) -> bool:
     )
     print("Validation OK" if ok else "Validation FAILED")
     return ok
-
-
-if __name__ == "__main__":
-    # Usage: python -m maintops_ai.generation.answer_validator [N]
-    # N = only the first N questions. Each new question is one LLM call (free keys have a
-    # daily limit); replies are cached in LLM_CACHE_FILE, so re-runs only pay for new prompts.
-    limit = int(sys.argv[1]) if len(sys.argv) > 1 else None
-    sys.exit(0 if validate_all(limit) else 1)

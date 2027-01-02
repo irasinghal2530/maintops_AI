@@ -1,4 +1,3 @@
-import json
 import uuid
 from pathlib import Path
 
@@ -13,18 +12,9 @@ from maintops_ai.config import (
     SPARSE_MODEL,
     VECTOR_DB_DIR,
 )
+from maintops_ai.rag.chunks import embedding_text, load_chunks
 
 BATCH_SIZE = 32
-
-
-def load_chunks(chunks_path: Path) -> list[dict]:
-    with chunks_path.open(encoding="utf-8") as f:
-        return [json.loads(line) for line in f if line.strip()]
-
-
-def embedding_text(chunk: dict) -> str:
-    """Text that gets embedded: the section heading gives the chunk its context."""
-    return f"{chunk['section']}\n\n{chunk['text']}" if chunk["section"] else chunk["text"]
 
 
 def create_collection(client: QdrantClient, vector_size: int) -> None:
@@ -109,7 +99,3 @@ def embed_all(chunks_dir: Path = CHUNKS_DIR) -> None:
     total = client.count(collection_name=COLLECTION_NAME).count
     print(f"Collection '{COLLECTION_NAME}' now holds {total} chunks.")
     client.close()
-
-
-if __name__ == "__main__":
-    embed_all()

@@ -1,15 +1,15 @@
 import hashlib
-import json
 import re
-import sys
 import time
 from pathlib import Path
 
 from google import genai
-from google.genai import errors, types
+from google.genai import types
 
 from maintops_ai.config import ANSWER_RETRIEVAL_METHOD, LLM_MODEL
-from maintops_ai.retrieval.retriever import TOP_K, Retriever
+from maintops_ai.llm import JsonlCache, call_metrics, cost_usd, generate
+from maintops_ai.rag.chunks import manual_label
+from maintops_ai.rag.retriever import TOP_K, Retriever
 
 # The exact sentence the model must use when the chunks don't contain the answer,
 # so the validator (and later the UI) can recognise "no answer" reliably.
@@ -29,17 +29,6 @@ Answer the question using ONLY the numbered manual excerpts you are given.
 
 CITATION = re.compile(r"\[(\d+)\]")
 
-# Free-tier keys allow only a few requests per minute: on "429 too many requests", wait and retry
-RETRIES = 3
-RETRY_WAIT_SECONDS = 60
-
-
-def manual_label(chunk: dict) -> str:
-    """e.g. 'ABB 3GZF500730-85 (Rev H, 06-2022)'; falls back to the source id for unlabelled manuals."""
-    if not chunk.get("manufacturer"):
-        return chunk["source"]
-    return f"{chunk['manufacturer']} {chunk['document_code']} ({chunk['revision']})"
-
 
 def format_context(chunks: list[dict]) -> str:
     """Number the chunks [1]..[n] and label each with the manual, section and pages it came from."""
@@ -50,11 +39,7 @@ def format_context(chunks: list[dict]) -> str:
     return "\n\n".join(blocks)
 
 
-class DailyQuotaExceeded(Exception):
-    """The API key has used up today's requests: retrying within the run won't help."""
-
-
-class LLMCache:
+class LLMCache(JsonlCache):
     """
     Saved LLM replies, keyed by model + system prompt + prompt. With temperature 0 the same
     prompt gives (nearly) the same reply, so re-running an evaluation reuses earlier replies
@@ -63,27 +48,20 @@ class LLMCache:
     """
 
     def __init__(self, path: Path):
-        self.path = path
-        self.replies = {}
-        if path.exists():
-            for line in path.read_text(encoding="utf-8").splitlines():
-                if line.strip():
-                    entry = json.loads(line)
-                    self.replies[entry["key"]] = entry["reply"]
+        super().__init__(path, field="reply")
 
     @staticmethod
     def key(prompt: str) -> str:
         return hashlib.sha256(f"{LLM_MODEL}\n{SYSTEM_PROMPT}\n{prompt}".encode("utf-8")).hexdigest()
 
     def get(self, prompt: str) -> str | None:
-        return self.replies.get(self.key(prompt))
+        return self.load(self.key(prompt))
 
-    def put(self, prompt: str, reply: str) -> None:
-        key = self.key(prompt)
-        self.replies[key] = reply
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps({"key": key, "model": LLM_MODEL, "reply": reply}, ensure_ascii=False) + "\n")
+    def put(self, prompt: str, reply: str, metrics: dict | None = None) -> None:
+        self.store(self.key(prompt), reply, metrics)
+
+    def get_metrics(self, prompt: str) -> dict | None:
+        return self.metrics.get(self.key(prompt))
 
 
 def cited_numbers(answer: str) -> list[int]:
@@ -92,37 +70,36 @@ def cited_numbers(answer: str) -> list[int]:
 
 
 class AnswerGenerator:
-    def __init__(self, retriever: Retriever | None = None, cache: LLMCache | None = None):
+    def __init__(self, retriever: Retriever | None = None, cache: LLMCache | None = None, measure: bool = False):
         self.retriever = retriever or Retriever()
         self.client = genai.Client()  # reads GEMINI_API_KEY (or GOOGLE_API_KEY) from the environment
         self.cache = cache  # optional: the evaluation passes one, interactive use doesn't
+        self.measure = measure  # ask again when a saved reply has no recorded time and tokens
 
-    def _ask_llm(self, prompt: str) -> str:
-        """Send the prompt to Gemini, retrying when the per-minute rate limit is hit."""
+    def _ask_llm(self, prompt: str) -> tuple[str, dict | None]:
+        """
+        Send the prompt to Gemini, or reuse the saved reply when there is one. Also returns the
+        call's time and tokens; for a saved reply those of the original call, if recorded.
+        """
         if self.cache and (cached := self.cache.get(prompt)) is not None:
-            return cached
-
+            metrics = self.cache.get_metrics(prompt)
+            if metrics or not self.measure:
+                return cached, metrics
         config = types.GenerateContentConfig(system_instruction=SYSTEM_PROMPT, temperature=0)
-        for attempt in range(1, RETRIES + 1):
-            try:
-                response = self.client.models.generate_content(model=LLM_MODEL, contents=prompt, config=config)
-                reply = (response.text or "").strip()
-                if self.cache and reply:
-                    self.cache.put(prompt, reply)
-                return reply
-            except errors.APIError as error:
-                if error.code == 429 and "PerDay" in str(error):
-                    raise DailyQuotaExceeded(str(error)) from error
-                if error.code != 429 or attempt == RETRIES:
-                    raise
-                print(f"  rate limit hit, waiting {RETRY_WAIT_SECONDS}s (attempt {attempt}/{RETRIES})")
-                time.sleep(RETRY_WAIT_SECONDS)
+        response, seconds = generate(self.client, prompt, config)
+        reply, metrics = (response.text or "").strip(), call_metrics(response, seconds)
+        if self.cache and reply:
+            self.cache.put(prompt, reply, metrics)
+        return reply, metrics
 
     def answer(self, question: str, source: str | list[str] | None = None, top_k: int = TOP_K) -> dict:
         """Retrieve chunks, ask the LLM to answer from them, and return answer + citations."""
+        started = time.perf_counter()
         chunks = self.retriever.search(question, top_k=top_k, source=source, method=ANSWER_RETRIEVAL_METHOD)
+        retrieval_s = time.perf_counter() - started
         prompt = f"Manual excerpts:\n\n{format_context(chunks)}\n\nQuestion: {question}"
-        text = self._ask_llm(prompt) or "The model returned no answer."
+        text, metrics = self._ask_llm(prompt)
+        text = text or "The model returned no answer."
 
         # Keep only citations that point at a real excerpt
         citations = [
@@ -139,19 +116,14 @@ class AnswerGenerator:
             "citations": citations,
             "chunks": chunks,
             "model": LLM_MODEL,
+            "latency": {
+                "retrieval_s": round(retrieval_s, 3),
+                "llm_s": metrics["seconds"] if metrics else None,
+                "total_s": round(retrieval_s + metrics["seconds"], 3) if metrics else None,
+            },
+            "usage": metrics,
+            "cost_usd": cost_usd(metrics) if metrics else None,
         }
 
     def close(self) -> None:
         self.retriever.close()
-
-
-if __name__ == "__main__":
-    # Usage: python -m maintops_ai.generation.generator "your question"
-    question = " ".join(sys.argv[1:]) or "What should I do if the motor fails to start?"
-
-    generator = AnswerGenerator()
-    result = generator.answer(question)
-    print(f"Q: {question}\n\n{result['answer']}\n\nSources:")
-    for c in result["citations"]:
-        print(f"  [{c['n']}] {c['manual']} | {c['section']} | pages {c['pages']}")
-    generator.close()

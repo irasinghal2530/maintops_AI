@@ -1,2 +1,1 @@
-def main() -> None:
-    print("Hello from maintops-ai!")
+"""MaintOps AI: evidence-grounded assistant for industrial motor maintenance."""

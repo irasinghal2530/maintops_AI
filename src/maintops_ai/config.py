@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -7,7 +8,8 @@ ROOT_DIR = Path(__file__).resolve().parents[2]
 # Load API keys (e.g. GEMINI_API_KEY) from maintops-ai/.env into the environment
 load_dotenv(ROOT_DIR / ".env")
 
-DATA_DIR = ROOT_DIR / "data"
+# Set MAINTOPS_DATA_DIR when the package is installed away from the repository (e.g. a container)
+DATA_DIR = Path(os.environ.get("MAINTOPS_DATA_DIR") or ROOT_DIR / "data")
 
 RAW_DIR = DATA_DIR / "raw" / "manuals"
 
@@ -57,14 +59,45 @@ RERANKER_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
 # Any model your key can use works here; see the list in Google AI Studio.
 LLM_MODEL = "gemini-2.5-flash"
 
+# Paid-tier list prices in US dollars per 1M tokens, used for the cost-per-query metric. Output
+# includes thinking tokens. Checked 2 Jan 2027: aistudio.google.com/docs/pricing and
+# cloud.google.com/vertex-ai/generative-ai/pricing. Google retired gemini-2.5-flash on 1 Dec 2026
+# and routes requests for it to gemini-3.5-flash-lite, which has the same prices.
+LLM_PRICES = {
+    "gemini-2.5-flash": {"input": 0.30, "cached_input": 0.03, "output": 2.50},
+    "gemini-3.5-flash-lite": {"input": 0.30, "cached_input": 0.03, "output": 2.50},
+}
+
 # Retrieval method that feeds the LLM (hybrid found 50/50 answers in the top 5)
 ANSWER_RETRIEVAL_METHOD = "hybrid"
 
 # Evaluation folder (questions in, results out)
 EVAL_DIR = DATA_DIR / "eval"
+RESULTS_DIR = EVAL_DIR / "results"
+
+# The RAG run that later runs are compared with (written by `eval answers --save-baseline`)
+RAG_BASELINE_FILE = EVAL_DIR / "rag_baseline.json"
 
 # Hand-checked questions used to measure retrieval and answer quality
 QUESTIONS_FILE = EVAL_DIR / "retrieval_questions_expanded.json"
 
 # LLM replies saved by the answer evaluation, so re-runs don't spend API requests again
 LLM_CACHE_FILE = EVAL_DIR / "llm_cache.jsonl"
+
+# --- Stage 2: equipment data and tools ---
+
+# Simulated plant: equipment registry, sensor readings, incidents and work orders (SQLite).
+# Rebuilt by `maintops-ai simulate`; every value in it is synthetic.
+EQUIPMENT_DB = DATA_DIR / "equipment" / "maintops.db"
+
+# The simulated clock: sensor readings end the hour before this, and tools treat it as "now"
+SIM_NOW = "2026-12-21T00:00:00"
+SIM_DAYS = 30
+
+# Hand-checked questions for the tool-calling agent, and its saved LLM replies
+AGENT_QUESTIONS_FILE = EVAL_DIR / "agent_questions.json"
+AGENT_CACHE_FILE = EVAL_DIR / "agent_cache.jsonl"
+
+# Upper bounds for one agent run: model calls, and tool calls across all of them
+AGENT_MAX_STEPS = 8
+AGENT_MAX_TOOL_CALLS = 10
